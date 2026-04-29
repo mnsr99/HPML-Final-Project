@@ -162,27 +162,35 @@ class Pipeline:
         max_tokens = max_tokens or self.config.model.max_tokens
 
         if self.enable_tiered_kv:
+            stage_start = time.perf_counter()
             blocks = build_rag_blocks(
                 prepared["query"],
                 prepared["retrieved_passages"],
                 max_context_length=self.config.model.llm_max_model_len,
             )
-            generated_texts, gen_time = self.generator.generate_with_blocks(
+            block_build_time = time.perf_counter() - stage_start
+            generated_texts, gen_time, gen_timing = self.generator.generate_with_blocks(
                 blocks,
                 max_tokens=max_tokens,
             )
+            gen_timing["block_build_time_s"] = block_build_time
         else:
+            render_start = time.perf_counter()
             prompt = format_rag_prompt(
                 prepared["query"],
                 prepared["retrieved_passages"],
                 tokenizer=self.generator.tokenizer,
             )
-            generated_texts, gen_time = self.generator.generate(
+            prompt_render_time = time.perf_counter() - render_start
+            generated_texts, gen_time, gen_timing = self.generator.generate(
                 prompt, max_tokens=max_tokens
             )
+            gen_timing["prompt_render_time_s"] = prompt_render_time
 
         timings = dict(prepared["timings"])
         timings["generation"] = gen_time
+        timings["ttft_ms"] = gen_timing.get("first_token_latency_ms", 0.0)
+        timings["tpot_ms"] = gen_timing.get("tpot_ms", 0.0)
         timings["total"] = sum(timings.values())
 
         return {
@@ -191,6 +199,7 @@ class Pipeline:
             "retrieved_passages": prepared["retrieved_passages"],
             "retrieved_scores": prepared["retrieved_scores"],
             "timings": timings,
+            "generation_timing": gen_timing,
         }
 
     def _cache_metadata(self) -> Dict[str, Any]:
@@ -212,6 +221,10 @@ class Pipeline:
         metadata = {
             "top_k": top_k,
             "model": self.config.model.llm_model_name,
+            "generation_timing": payload.get("generation_timing", {}),
+            "quantization_requested": self.generator.quantization_requested,
+            "quantization_applied": self.generator.quantization_applied,
+            "quantization_fallback_reason": self.generator.quantization_fallback_reason,
             **self._cache_metadata(),
         }
         if extra_metadata:
@@ -378,17 +391,19 @@ class Pipeline:
                 passages[:top_k],
                 max_context_length=self.config.model.llm_max_model_len,
             )
-            generated_texts, gen_time = self.generator.generate_with_blocks(
+            generated_texts, gen_time, gen_timing = self.generator.generate_with_blocks(
                 blocks, max_tokens=max_tokens or self.config.model.max_tokens
             )
         else:
             prompt = format_rag_prompt(
                 query, passages[:top_k], tokenizer=self.generator.tokenizer
             )
-            generated_texts, gen_time = self.generator.generate(
+            generated_texts, gen_time, gen_timing = self.generator.generate(
                 prompt, max_tokens=max_tokens or self.config.model.max_tokens
             )
         timings["generation"] = gen_time
+        timings["ttft_ms"] = gen_timing.get("first_token_latency_ms", 0.0)
+        timings["tpot_ms"] = gen_timing.get("tpot_ms", 0.0)
 
         cache_stats = (
             self.generator.get_tiered_cache_stats() if self.enable_tiered_kv else {}
@@ -405,6 +420,10 @@ class Pipeline:
                 "model": self.config.model.llm_model_name,
                 "tiered_kv_enabled": self.enable_tiered_kv,
                 "tiered_kv_cache": cache_stats,
+                "generation_timing": gen_timing,
+                "quantization_requested": self.generator.quantization_requested,
+                "quantization_applied": self.generator.quantization_applied,
+                "quantization_fallback_reason": self.generator.quantization_fallback_reason,
             },
         )
 

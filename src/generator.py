@@ -111,6 +111,9 @@ class Generator:
             sys.exit(1)
 
         self.engine = None
+        self.quantization_requested = quantization
+        self.quantization_applied = quantization
+        self.quantization_fallback_reason = None
         self._initialize_engine()
 
     def _initialize_engine(self):
@@ -123,6 +126,28 @@ class Generator:
             logger.error("vLLM not installed. Install with: uv install vllm")
             sys.exit(1)
 
+        # Best-effort preflight validation before full engine load.
+        # NOTE: vLLM support evolves quickly; this check is intentionally conservative.
+        requested_quant = self.quantization_requested
+        if requested_quant:
+            can_quantize = torch.cuda.is_available()
+            if requested_quant == "fp8" and can_quantize:
+                major, _ = torch.cuda.get_device_capability(0)
+                if major < 8:
+                    can_quantize = False
+                    self.quantization_fallback_reason = (
+                        f"fp8 requires newer GPU arch; capability={major}"
+                    )
+            if not can_quantize:
+                logger.warning(
+                    "Requested quantization '%s' is not supported in this runtime; "
+                    "falling back to no quantization.",
+                    requested_quant,
+                )
+                self.quantization_applied = None
+            else:
+                self.quantization_applied = requested_quant
+
         try:
             logger.info("Initializing vLLM engine...")
             self.engine = LLM(
@@ -134,13 +159,39 @@ class Generator:
                 dtype="auto",
                 enforce_eager=True,
                 enable_prefix_caching=self.enable_kv_reuse,
-                quantization=self.quantization,
+                quantization=self.quantization_applied,
             )
             # Get tokenizer for chat template
             self.tokenizer = self.engine.get_tokenizer()
             logger.info("vLLM engine initialized successfully")
         except RuntimeError as e:
             err = str(e)
+            # Runtime-safe quantization fallback for unsupported/regressive backends.
+            if self.quantization_applied is not None and any(
+                token in err.lower()
+                for token in ["quant", "fp8", "awq", "gptq", "not supported"]
+            ):
+                logger.warning(
+                    "Quantization mode '%s' failed at runtime (%s). Retrying without quantization.",
+                    self.quantization_applied,
+                    e,
+                )
+                self.quantization_fallback_reason = str(e)
+                self.quantization_applied = None
+                self.engine = LLM(
+                    model=self.model_name,
+                    trust_remote_code=True,
+                    max_model_len=self.max_model_len,
+                    gpu_memory_utilization=self.gpu_memory_utilization,
+                    tensor_parallel_size=self.tensor_parallel_size,
+                    dtype="auto",
+                    enforce_eager=True,
+                    enable_prefix_caching=self.enable_kv_reuse,
+                    quantization=None,
+                )
+                self.tokenizer = self.engine.get_tokenizer()
+                logger.info("vLLM engine initialized successfully after quantization fallback")
+                return
             if "out of memory" in err.lower() or "not enough gpu memory" in err.lower():
                 logger.error("ERROR: Not enough GPU memory to load model")
                 logger.error(f"  Tried to load: {self.model_name}")
@@ -165,7 +216,7 @@ class Generator:
         top_p: Optional[float] = None,
         max_tokens: Optional[int] = None,
         stop: Optional[List[str]] = None,
-    ) -> Tuple[List[str], float]:
+    ) -> Tuple[List[str], float, Dict[str, Any]]:
         import contextlib
         import io
 
@@ -187,10 +238,24 @@ class Generator:
 
         with contextlib.redirect_stderr(io.StringIO()):
             outputs = self.engine.generate(prompts, sampling_params, use_tqdm=False)
+        first_token_time = time.perf_counter()
         results = [output.outputs[0].text for output in outputs]
 
         elapsed = time.perf_counter() - start_time
-        return results, elapsed
+        # NOTE: vLLM does not reliably expose per-token decode timestamps for this API path.
+        # We expose stable fields with best-effort proxy values for future upgrade.
+        output_token_counts = [len(self.tokenizer.encode(t)) for t in results]
+        total_tokens = int(sum(output_token_counts))
+        ttft_ms = (first_token_time - start_time) * 1000.0 if results else 0.0
+        tpot_ms = (elapsed * 1000.0 / total_tokens) if total_tokens > 0 else 0.0
+        timing = {
+            "decode_time_s": elapsed,
+            "first_token_latency_ms": ttft_ms,
+            "output_token_count": total_tokens,
+            "output_token_counts": output_token_counts,
+            "tpot_ms": tpot_ms,
+        }
+        return results, elapsed, timing
 
     def _get_block_token_count(self, block) -> int:
         """Estimate token count for a prompt block using the active tokenizer."""
@@ -221,17 +286,38 @@ class Generator:
         top_p: Optional[float] = None,
         max_tokens: Optional[int] = None,
         stop: Optional[List[str]] = None,
-    ) -> Tuple[List[str], float]:
+    ) -> Tuple[List[str], float, Dict[str, Any]]:
         """Generate from cache-aware prompt blocks."""
-        self.prepare_blocks(blocks)
+        prep_start = time.perf_counter()
+        prepared_entries = []
+        # Guardrail: when prefix caching is enabled, skip explicit tiered entry prep
+        # to avoid duplicate preprocessing work in combined kv+tiered mode.
+        if not self.enable_kv_reuse:
+            prepared_entries = self.prepare_blocks(blocks)
+        prep_elapsed = time.perf_counter() - prep_start
+
+        render_start = time.perf_counter()
         prompt = render_blocks_to_prompt(blocks, tokenizer=self.tokenizer)
-        return self.generate(
+        render_elapsed = time.perf_counter() - render_start
+        logger.debug(
+            "Block prompt prep timings: prepare_blocks=%.4fs render_prompt=%.4fs entries=%d kv=%s tiered=%s",
+            prep_elapsed,
+            render_elapsed,
+            len(prepared_entries),
+            self.enable_kv_reuse,
+            self.enable_tiered_kv,
+        )
+        results, elapsed, timing = self.generate(
             prompt,
             temperature=temperature,
             top_p=top_p,
             max_tokens=max_tokens,
             stop=stop,
         )
+        timing["block_prepare_time_s"] = prep_elapsed
+        timing["prompt_render_time_s"] = render_elapsed
+        timing["engine_generate_time_s"] = elapsed
+        return results, elapsed, timing
 
     def generate_single(
         self,
@@ -241,7 +327,7 @@ class Generator:
         max_tokens: Optional[int] = None,
         stop: Optional[List[str]] = None,
     ) -> str:
-        results, _ = self.generate(
+        results, _, _ = self.generate(
             [prompt],
             temperature=temperature,
             top_p=top_p,
@@ -258,6 +344,9 @@ class Generator:
             "tensor_parallel_size": self.tensor_parallel_size,
             "enable_kv_reuse": self.enable_kv_reuse,
             "batch_size": self.batch_size,
+            "quantization_requested": self.quantization_requested,
+            "quantization_applied": self.quantization_applied,
+            "quantization_fallback_reason": self.quantization_fallback_reason,
             "quantization": self.quantization,
             "enable_tiered_kv": self.enable_tiered_kv,
             "engine_initialized": self.engine is not None,
